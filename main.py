@@ -17,7 +17,7 @@ from docx.shared import RGBColor, Pt
 from docx.oxml.ns import qn
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeoutError
 
-__version__ = "1.4"
+__version__ = "1.5"
 # ==============================================================================
 #  КОНФИГУРАЦИЯ
 # ==============================================================================
@@ -68,15 +68,15 @@ def save_config(cfg):
 
 
 # ==============================================================================
-#  СЛОВАРИ / ЭВРИСТИКИ
+#  СЛОВАРИ / ЭВРИСТИКИ / ФОРМАТИРОВАНИЕ WORD
 # ==============================================================================
 
 NAME_REPLACEMENTS = {
-    "Артем": "Артём", "Aлена": "Алёна", "Федор": "Фёдор", "Эдуарт": "Эдуард",
+    "Артем": "Артём", "Aлена": "Алёна", "Федор": "Фёдор", "Федоровна": "Фёдоровна", "Эдуарт": "Эдуард",
     "Семен": "Семён", "Петр": "Пётр", "Наталья": "Наталия", "Софья": "София",
     "Дарья": "Дария", "Марья": "Мария", "Данил": "Даниил", "Данила": "Даниил",
     "Кирил": "Кирилл", "Филип": "Филипп", "Генадий": "Геннадий", "Ала": "Алла",
-    "Темур": "Тимур", "Артём": "Артем", "Алёна": "Aлена", "Фёдор": "Федор",
+    "Темур": "Тимур", "Артём": "Артем", "Алёна": "Aлена", "Фёдор": "Федор", "Фёдоровна": "Федоровна",
     "Эдуард": "Эдуарт", "Семён": "Семен", "Пётр": "Петр", "Наталия": "Наталья",
     "София": "Софья", "Дария": "Дарья", "Мария": "Марья", "Даниил": "Данил",
     "Кирилл": "Кирил", "Филипп": "Филип", "Геннадий": "Генадий", "Алла": "Ала",
@@ -161,6 +161,7 @@ def get_short_group_name(faculty, kafedra, default_group=""):
         ("сквозных технологий", "Т-университет"),
         ("физической культуры и спорта", "ИФКиС"),
         ("информатика и вычислительная техника", "ИиВТ"),
+        ("инновационный бизнес и менеджмент", "ЭУСиТ"),
         ("колледж экономики управления и права", "КЭУП"),
         ("кораблестроение и морская техника", "КиМТ"),
         ("отдел магистратуры", "Отдел Магистратуры"),
@@ -184,6 +185,102 @@ def get_short_group_name(faculty, kafedra, default_group=""):
             return short_name
 
     return default_group
+
+
+def _extract_font_info(cell):
+    """Извлекает (font_name, font_size) из ячейки: run -> pPr/rPr -> стиль абзаца."""
+    font_name = None
+    font_size = None
+
+    for p in cell.paragraphs:
+        # 1. Прямое форматирование в тексте ячейки (runs)
+        for r in p.runs:
+            if not font_name and r.font.name:
+                font_name = r.font.name
+            if not font_size and r.font.size:
+                font_size = r.font.size
+            if font_name and font_size:
+                return font_name, font_size
+
+        # 2. Скрытые настройки абзаца (w:pPr/w:rPr)
+        pPr = p._p.pPr
+        if pPr is not None:
+            p_rPr = pPr.find(qn('w:rPr'))
+            if p_rPr is not None:
+                if not font_name:
+                    rFonts = p_rPr.find(qn('w:rFonts'))
+                    if rFonts is not None:
+                        font_name = (
+                            rFonts.get(qn('w:ascii'))
+                            or rFonts.get(qn('w:hAnsi'))
+                            or rFonts.get(qn('w:cs'))
+                        )
+                if not font_size:
+                    sz = p_rPr.find(qn('w:sz'))
+                    if sz is not None and sz.get(qn('w:val')):
+                        try:
+                            font_size = Pt(int(sz.get(qn('w:val'))) / 2)
+                        except ValueError:
+                            pass
+
+        # 3. Стиль абзаца и его родительские стили
+        style = p.style
+        while style is not None and (not font_name or not font_size):
+            if style.font:
+                if not font_name and style.font.name:
+                    font_name = style.font.name
+                if not font_size and style.font.size:
+                    font_size = style.font.size
+            style = style.base_style
+
+        if font_name and font_size:
+            break
+
+    return font_name, font_size
+
+
+def set_cell_text_keep_format(cell, text, highlight_color=None, reference_cell=None):
+    """Заменяет текст в ячейке, сохраняя её исходные отступы, стиль, шрифт и размер.
+    Если ячейка была пустой и без своего шрифта/размера — копирует их из reference_cell.
+    """
+    was_empty = not cell.text.strip()
+
+    if not cell.paragraphs:
+        p = cell.add_paragraph()
+    else:
+        p = cell.paragraphs[0]
+        for extra_p in cell.paragraphs[1:]:
+            extra_p._element.getparent().remove(extra_p._element)
+
+    if p.runs:
+        run = p.runs[0]
+        run.text = text
+        for extra_r in p.runs[1:]:
+            extra_r._element.getparent().remove(extra_r._element)
+    else:
+        run = p.add_run(text)
+        pPr = p._p.pPr
+        if pPr is not None:
+            p_rPr = pPr.find(qn('w:rPr'))
+            if p_rPr is not None and run._r.rPr is None:
+                run._r.insert(0, copy.deepcopy(p_rPr))
+
+    # Для пустой неотформатированной ячейки подтягиваем шрифт и размер из reference_cell
+    if was_empty and reference_cell is not None and reference_cell._tc is not cell._tc:
+        if not run.font.name or not run.font.size:
+            ref_name, ref_size = _extract_font_info(reference_cell)
+            if not run.font.name and ref_name:
+                run.font.name = ref_name
+                rFonts = run._r.get_or_add_rPr().find(qn('w:rFonts'))
+                if rFonts is not None:
+                    for attr in ('w:asciiTheme', 'w:hAnsiTheme', 'w:csTheme'):
+                        rFonts.attrib.pop(qn(attr), None)
+                    rFonts.set(qn('w:cs'), ref_name)
+            if not run.font.size and ref_size:
+                run.font.size = ref_size
+
+    if highlight_color is not None:
+        run.font.color.rgb = highlight_color
 
 
 # ==============================================================================
@@ -273,7 +370,7 @@ class DocCheckerApp:
 
         self.short_group_var = tk.BooleanVar(value=False)
         self.chk_short_group = tk.Checkbutton(
-            self.frame_options, text="Вписывать сокращенные названия групп (по таблице факультетов)",
+            self.frame_options, text="Вписывать сокращенные названия факультета",
             variable=self.short_group_var, font=("Segoe UI", 10), bg="#FFFFFF", fg="#333333",
             activebackground="#FFFFFF", activeforeground="#333333", selectcolor="#FFFFFF"
         )
@@ -418,13 +515,13 @@ class DocCheckerApp:
             "Программа сверяет данные из Word-документа с базой edu.donstu.ru и "
             "автоматически дозаполняет пустые ячейки.\n\n"
             "НОВОЕ:\n"
-            "Галочка «Вписывать сокращенные названия групп» автоматически заменяет или заполняет "
-            "группу сокращенным названием факультета/института согласно утвержденному справочнику "
+            "Галочка «Вписывать сокращенные названия факультета» автоматически заменяет или заполняет "
+            "факультет сокращенным названием согласно утвержденному справочнику "
             "(например: АМиУ, АП, ИС, ШколаХ, Т-университет, АТК, IThub и др.).\n\n"
             "КАК ДОЛЖНЫ НАЗЫВАТЬСЯ КОЛОНКИ В WORD:\n\n"
             "ФИО, Группа, Номер зачетной книжки, Факультет, Кафедра, Курс, Год поступления, Дата рождения, Гражданство, Телефон, Email, Логин, ID студента\n"
             "\n"
-            f"v. {version}"
+            f"v. {__version__}"
         )
         messagebox.showinfo("О программе и справка", about_text)
 
@@ -921,8 +1018,8 @@ class DocCheckerApp:
                                     for label in doc_columns.keys():
                                         val = s_data.get(label)
 
-                                        # Если включено сокращение и колонка Группа или Факультет
-                                        if use_short_group and label in ['Группа', 'Факультет']:
+                                        # Если включено сокращение — применяем только к колонке Факультет
+                                        if use_short_group and label == 'Факультет':
                                             val = get_short_group_name(
                                                 s_data.get('Факультет'),
                                                 s_data.get('Кафедра'),
@@ -960,6 +1057,8 @@ class DocCheckerApp:
 
                     try:
                         row_updated = False
+                        ref_cell = row.cells[doc_columns['ФИО']]
+
                         for label, col_idx in doc_columns.items():
                             if not aggregated_site_data[label]:
                                 continue
@@ -978,14 +1077,13 @@ class DocCheckerApp:
                                     f"{aggregated_site_data.get('ФИО', [fio])[0]}: {label} "
                                     f"[{display_doc_val}] ➔ [{final_val}]")
 
-                                row.cells[col_idx].text = final_val
+                                set_cell_text_keep_format(
+                                    row.cells[col_idx],
+                                    final_val,
+                                    highlight_color=RGBColor(0, 140, 40),
+                                    reference_cell=ref_cell
+                                )
                                 row_updated = True
-
-                                for paragraph in row.cells[col_idx].paragraphs:
-                                    for run in paragraph.runs:
-                                        run.font.color.rgb = RGBColor(0, 140, 40)
-                                        run.font.name = 'Times New Roman'
-                                        run.font.size = Pt(12)
 
                         if row_updated:
                             self.stats["updated"] += 1
